@@ -170,8 +170,9 @@ def new_bill():
                 gst_amount=subtotal*gst/100; grand=max(0,subtotal+gst_amount-discount)
                 bill_no=f"BILL{(con.execute('SELECT COALESCE(MAX(id),0)+1 n FROM bills').fetchone()['n']):04d}"
                 cur=con.execute("INSERT INTO bills(bill_no,customer_name,mobile,subtotal,gst_percent,gst_amount,discount,grand_total,bill_date) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",(bill_no,customer,mobile,subtotal,gst,gst_amount,discount,grand,datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                bill_id = cur.fetchone()["id"]
                 for product,qty,total in items:
-                    con.execute("INSERT INTO bill_items(bill_id,product_name,quantity,price,total) VALUES(%s,%s,%s,%s,%s)",(cur.fetchone()["id"],product["name"],qty,product["price"],total))
+                    con.execute("INSERT INTO bill_items(bill_id,product_name,quantity,price,total) VALUES(%s,%s,%s,%s,%s)",(bill_id,product["name"],qty,product["price"],total))
                     con.execute("UPDATE products SET quantity=quantity-%s WHERE id=%s",(qty,product["id"]))
             return redirect(url_for("bill_detail",bill_id=bill_no))
         except (ValueError,TypeError):
