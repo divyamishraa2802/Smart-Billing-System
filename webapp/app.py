@@ -72,6 +72,15 @@ def init_db():
         else:
             con.execute("INSERT INTO users(username,password) VALUES(?,?)", (ADMIN_USERNAME, generate_password_hash(ADMIN_PASSWORD)))
 
+_database_initialized = False
+
+@app.before_request
+def ensure_database():
+    global _database_initialized
+    if not _database_initialized:
+        init_db()
+        _database_initialized = True
+
 def login_required(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
