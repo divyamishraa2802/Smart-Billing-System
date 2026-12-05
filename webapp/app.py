@@ -1,5 +1,6 @@
 import os
-import sqlite3
+import psycopg
+from psycopg.rows import dict_row
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -9,7 +10,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-before-deploying")
-DB_PATH = os.environ.get("DATABASE_PATH", str(Path(__file__).parent / "billing_web.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 
@@ -51,27 +52,23 @@ form.stack{display:grid;gap:13px;max-width:620px}label{font-size:13px;font-weigh
 """
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    if not DATABASE_URL:
+        raise RuntimeError("Set DATABASE_URL to your Neon PostgreSQL connection string in Render environment variables.")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 def init_db():
     if not ADMIN_USERNAME or not ADMIN_PASSWORD:
         raise RuntimeError("Set ADMIN_USERNAME and ADMIN_PASSWORD environment variables before starting the web app.")
     with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, category TEXT, price REAL NOT NULL, quantity INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS bills(id INTEGER PRIMARY KEY AUTOINCREMENT, bill_no TEXT UNIQUE NOT NULL, customer_name TEXT NOT NULL, mobile TEXT NOT NULL, subtotal REAL NOT NULL, gst_percent REAL NOT NULL, gst_amount REAL NOT NULL, discount REAL NOT NULL, grand_total REAL NOT NULL, bill_date TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS bill_items(id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER NOT NULL REFERENCES bills(id), product_name TEXT NOT NULL, quantity INTEGER NOT NULL, price REAL NOT NULL, total REAL NOT NULL);
-        """)
-        user = con.execute("SELECT id FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
+        con.execute("CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS products (id BIGSERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, category TEXT, price DOUBLE PRECISION NOT NULL, quantity INTEGER NOT NULL DEFAULT 0)")
+        con.execute("CREATE TABLE IF NOT EXISTS bills (id BIGSERIAL PRIMARY KEY, bill_no TEXT UNIQUE NOT NULL, customer_name TEXT NOT NULL, mobile TEXT NOT NULL, subtotal DOUBLE PRECISION NOT NULL, gst_percent DOUBLE PRECISION NOT NULL, gst_amount DOUBLE PRECISION NOT NULL, discount DOUBLE PRECISION NOT NULL, grand_total DOUBLE PRECISION NOT NULL, bill_date TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS bill_items (id BIGSERIAL PRIMARY KEY, bill_id BIGINT NOT NULL REFERENCES bills(id), product_name TEXT NOT NULL, quantity INTEGER NOT NULL, price DOUBLE PRECISION NOT NULL, total DOUBLE PRECISION NOT NULL)")
+        user = con.execute("SELECT id FROM users WHERE username=%s", (ADMIN_USERNAME,)).fetchone()
         if user:
-            con.execute("UPDATE users SET password=? WHERE username=?", (generate_password_hash(ADMIN_PASSWORD), ADMIN_USERNAME))
+            con.execute("UPDATE users SET password=%s WHERE username=%s", (generate_password_hash(ADMIN_PASSWORD), ADMIN_USERNAME))
         else:
-            con.execute("INSERT INTO users(username,password) VALUES(?,?)", (ADMIN_USERNAME, generate_password_hash(ADMIN_PASSWORD)))
-
+            con.execute("INSERT INTO users(username,password) VALUES(%s,%s)", (ADMIN_USERNAME, generate_password_hash(ADMIN_PASSWORD)))
 _database_initialized = False
 
 @app.before_request
@@ -100,7 +97,7 @@ def index():
 def login():
     if request.method == "POST":
         with db() as con:
-            user = con.execute("SELECT * FROM users WHERE username=?", (request.form.get("username","").strip(),)).fetchone()
+            user = con.execute("SELECT * FROM users WHERE username=%s", (request.form.get("username","").strip(),)).fetchone()
         if user and check_password_hash(user["password"], request.form.get("password","")):
             session.clear()
             session["user_id"], session["username"] = user["id"], user["username"]
@@ -122,7 +119,7 @@ def dashboard():
         bills = con.execute("SELECT COUNT(*) n FROM bills").fetchone()["n"]
         revenue = con.execute("SELECT COALESCE(SUM(grand_total),0) n FROM bills").fetchone()["n"]
         today = datetime.now().strftime("%Y-%m-%d")
-        today_sales = con.execute("SELECT COALESCE(SUM(grand_total),0) n FROM bills WHERE bill_date LIKE ?",(today+"%",)).fetchone()["n"]
+        today_sales = con.execute("SELECT COALESCE(SUM(grand_total),0) n FROM bills WHERE bill_date LIKE %s",(today+"%",)).fetchone()["n"]
         recent = con.execute("SELECT bill_no,customer_name,grand_total,bill_date FROM bills ORDER BY id DESC LIMIT 6").fetchall()
     body = """<div class="eyebrow">OVERVIEW</div><h1 class="heading">Dashboard</h1><div class="grid">
     <div class="card"><div class="muted">Total products</div><div class="metric">{{ products }}</div></div><div class="card"><div class="muted">Total bills</div><div class="metric">{{ bills }}</div></div>
@@ -148,7 +145,7 @@ def add_product():
         if not name or price<0 or qty<0: flash("Please enter valid product details."); return redirect(url_for("add_product"))
         with db() as con:
             code=f"P{(con.execute('SELECT COALESCE(MAX(id),0)+1 n FROM products').fetchone()['n']):04d}"
-            con.execute("INSERT INTO products(code,name,category,price,quantity) VALUES(?,?,?,?,?)",(code,name,category,price,qty))
+            con.execute("INSERT INTO products(code,name,category,price,quantity) VALUES(%s,%s,%s,%s,%s)",(code,name,category,price,qty))
         flash(f"Product {code} added."); return redirect(url_for("products"))
     body="""<h1 class="heading">Add product</h1><form class="stack" method="post"><label>Product name<input name="name" required></label><label>Category<input name="category"></label><div class="row"><label>Price (₹)<input name="price" type="number" min="0" step="0.01" required></label><label>Opening stock<input name="quantity" type="number" min="0" step="1" required></label></div><button class="btn">Save product</button></form>"""
     return page("Add Product","products",body)
@@ -167,15 +164,15 @@ def new_bill():
             items=[]; subtotal=0
             with db() as con:
                 for pid,q in zip(ids,quantities):
-                    qty=int(q); product=con.execute("SELECT * FROM products WHERE id=?",(int(pid),)).fetchone()
+                    qty=int(q); product=con.execute("SELECT * FROM products WHERE id=%s",(int(pid),)).fetchone()
                     if not product or qty<1 or qty>product["quantity"]: raise ValueError()
                     total=product["price"]*qty; subtotal+=total; items.append((product,qty,total))
                 gst_amount=subtotal*gst/100; grand=max(0,subtotal+gst_amount-discount)
                 bill_no=f"BILL{(con.execute('SELECT COALESCE(MAX(id),0)+1 n FROM bills').fetchone()['n']):04d}"
-                cur=con.execute("INSERT INTO bills(bill_no,customer_name,mobile,subtotal,gst_percent,gst_amount,discount,grand_total,bill_date) VALUES(?,?,?,?,?,?,?,?,?)",(bill_no,customer,mobile,subtotal,gst,gst_amount,discount,grand,datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                cur=con.execute("INSERT INTO bills(bill_no,customer_name,mobile,subtotal,gst_percent,gst_amount,discount,grand_total,bill_date) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",(bill_no,customer,mobile,subtotal,gst,gst_amount,discount,grand,datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
                 for product,qty,total in items:
-                    con.execute("INSERT INTO bill_items(bill_id,product_name,quantity,price,total) VALUES(?,?,?,?,?)",(cur.lastrowid,product["name"],qty,product["price"],total))
-                    con.execute("UPDATE products SET quantity=quantity-? WHERE id=?",(qty,product["id"]))
+                    con.execute("INSERT INTO bill_items(bill_id,product_name,quantity,price,total) VALUES(%s,%s,%s,%s,%s)",(cur.fetchone()["id"],product["name"],qty,product["price"],total))
+                    con.execute("UPDATE products SET quantity=quantity-%s WHERE id=%s",(qty,product["id"]))
             return redirect(url_for("bill_detail",bill_id=bill_no))
         except (ValueError,TypeError):
             flash("Check customer details, product quantities, stock, GST and discount. No bill was created.")
@@ -194,9 +191,9 @@ def bills():
 @login_required
 def bill_detail(bill_id):
     with db() as con:
-        bill=con.execute("SELECT * FROM bills WHERE bill_no=?",(bill_id,)).fetchone()
+        bill=con.execute("SELECT * FROM bills WHERE bill_no=%s",(bill_id,)).fetchone()
         if not bill: abort(404)
-        items=con.execute("SELECT * FROM bill_items WHERE bill_id=?",(bill["id"],)).fetchall()
+        items=con.execute("SELECT * FROM bill_items WHERE bill_id=%s",(bill["id"],)).fetchall()
     body="""<div class="actions"><a class="btn secondary" href="{{ url_for('bills') }}">← Bill history</a><button class="btn" onclick="window.print()">Print invoice</button></div><div class="panel" id="invoice"><div style="display:flex;justify-content:space-between;gap:15px"><div><h2>SMART BILLING</h2><p class="muted">Sales invoice</p></div><div class="right"><strong>{{ bill['bill_no'] }}</strong><br><span class="muted">{{ bill['bill_date'] }}</span></div></div><hr style="border:0;border-top:1px solid #e6ebf2"><p><strong>Bill to:</strong> {{ bill['customer_name'] }}<br><strong>Mobile:</strong> {{ bill['mobile'] }}</p><table><tr><th>Product</th><th>Qty</th><th>Price</th><th class="right">Total</th></tr>{% for i in items %}<tr><td>{{ i['product_name'] }}</td><td>{{ i['quantity'] }}</td><td>₹{{ '%.2f'|format(i['price']) }}</td><td class="right">₹{{ '%.2f'|format(i['total']) }}</td></tr>{% endfor %}</table><div class="total">Subtotal: ₹{{ '%.2f'|format(bill['subtotal']) }}<br>GST ({{ bill['gst_percent'] }}%): ₹{{ '%.2f'|format(bill['gst_amount']) }}<br>Discount: ₹{{ '%.2f'|format(bill['discount']) }}<br><span style="color:#2563eb">Grand total: ₹{{ '%.2f'|format(bill['grand_total']) }}</span></div></div><style>@media print{.side,.top,.actions{display:none!important}.content{padding:0}.panel{border:0;box-shadow:none}}</style>"""
     return page(bill_id,"bills",body,bill=bill,items=items)
 
