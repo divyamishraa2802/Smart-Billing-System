@@ -2,6 +2,7 @@ services:
   - type: web
     name: smart-billing-web
     runtime: python
+    plan: free
     branch: web-version
     rootDir: webapp
     buildCommand: pip install -r requirements.txt
