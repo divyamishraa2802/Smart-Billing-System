@@ -2,6 +2,7 @@ services:
   - type: web
     name: smart-billing-web
     runtime: python
+    branch: web-version
     rootDir: webapp
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app
@@ -13,8 +14,4 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: DATABASE_PATH
-        value: /var/data/billing_web.db
-    disk:
-      name: smart-billing-data
-      mountPath: /var/data
-      sizeGB: 1
+        value: /tmp/billing_web.db
